@@ -52,9 +52,7 @@ def generate_detect_dataset(config: GenerateConfig, *, progress=None, engine=Non
     eng: DetectionEngine = engine or get_engine(model_p)
 
     names = eng.names or [f"class_{i}" for i in range(80)]
-    yaml_lines = ["path: .", "train: images", "names:"]
-    for i, n in enumerate(names):
-        yaml_lines.append(f"  {i}: {n}")
+    yaml_lines = _data_yaml_lines(scanned.images, names)
     (out.output_root / "data.yaml").parent.mkdir(parents=True, exist_ok=True)
     (out.output_root / "data.yaml").write_text("\n".join(yaml_lines) + "\n", encoding="utf-8")
 
@@ -97,6 +95,30 @@ def generate_detect_dataset(config: GenerateConfig, *, progress=None, engine=Non
             out.errors.append(f"{item.path}: {exc}")
 
     return out
+
+
+def _data_yaml_lines(images, names: list[str]) -> list[str]:
+    splits = []
+    for item in images:
+        if item.split and item.split not in splits:
+            splits.append(item.split)
+    yaml_lines = ["path: ."]
+    if splits:
+        if "train" in splits:
+            yaml_lines.append("train: images/train")
+        validation_split = "valid" if "valid" in splits else "val" if "val" in splits else None
+        if validation_split:
+            yaml_lines.append(f"val: images/{validation_split}")
+        if "test" in splits:
+            yaml_lines.append("test: images/test")
+        if "train" not in splits and not validation_split and "test" not in splits:
+            yaml_lines.append(f"train: images/{splits[0]}")
+    else:
+        yaml_lines.append("train: images")
+    yaml_lines.append("names:")
+    for i, n in enumerate(names):
+        yaml_lines.append(f"  {i}: {n}")
+    return yaml_lines
 
 
 def main():

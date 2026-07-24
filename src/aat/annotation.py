@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+from math import ceil
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 from PIL import Image
 
 from aat.dataset import guess_label_for_image, guess_label_root, scan_viewer_images
@@ -18,9 +18,9 @@ except Exception:
     mask_to_segment_points = None  # type: ignore
 
 try:
-    from yolo_annotator.annotation_viewer import auto_trace_segment_points  # type: ignore
+    from yolo_annotator.annotation_viewer import auto_trace_segment_points as _legacy_auto_trace_segment_points  # type: ignore
 except Exception:
-    auto_trace_segment_points = None  # type: ignore
+    _legacy_auto_trace_segment_points = None  # type: ignore
 
 
 __all__ = [
@@ -56,8 +56,8 @@ def canvas_rect_to_image_rect(
     canvas_y1, canvas_y2 = sorted((float(start[1]), float(end[1])))
     x1 = int(max(0, min(image_width, (canvas_x1 - float(transform["x"])) / scale)))
     y1 = int(max(0, min(image_height, (canvas_y1 - float(transform["y"])) / scale)))
-    x2 = int(max(0, min(image_width, np.ceil((canvas_x2 - float(transform["x"])) / scale))))
-    y2 = int(max(0, min(image_height, np.ceil((canvas_y2 - float(transform["y"])) / scale))))
+    x2 = int(max(0, min(image_width, ceil((canvas_x2 - float(transform["x"])) / scale))))
+    y2 = int(max(0, min(image_height, ceil((canvas_y2 - float(transform["y"])) / scale))))
     return x1, y1, x2, y2
 
 
@@ -91,7 +91,7 @@ def _shape_bounds(shape: AnnotationShape) -> tuple[int, int, int, int]:
         return 0, 0, 0, 0
     xs = [point[0] for point in shape.points]
     ys = [point[1] for point in shape.points]
-    return int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys)))
+    return int(min(xs)), int(min(ys)), int(max(xs)), int(max(ys))
 
 
 # Simple auto-trace fallback if the heavy one is unavailable
@@ -104,9 +104,9 @@ def auto_trace_segment_points(
     threshold: float = 18.0,
 ) -> list[tuple[float, float]] | None:
     """Lightweight auto-trace. Falls back to None if heavy deps unavailable."""
-    if auto_trace_segment_points is not None:  # type: ignore
+    if _legacy_auto_trace_segment_points is not None:  # type: ignore
         try:
-            return auto_trace_segment_points(image, rect, epsilon_ratio=epsilon_ratio, max_points=max_points, threshold=threshold)  # type: ignore
+            return _legacy_auto_trace_segment_points(image, rect, epsilon_ratio=epsilon_ratio, max_points=max_points, threshold=threshold)  # type: ignore
         except Exception:
             pass
     return None
