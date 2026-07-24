@@ -1,12 +1,12 @@
-﻿<#
+<#
 Build script for Arrington Annotation Tool (AAT)
 
 Output: ./build/Arrington Annotation Tool/  (onedir bundle)
 
 The AAT folder is self-contained for building + deploying:
-- src/ + tools/ + pyproject.toml   → Python GUI + aat / yolo_annotator packages
-- engine/                          → Pre-built C++ TensorRT worker + required DLLs (vendored runtime)
-- engine-src/                      → Full source to rebuild the C++ engine (worker/, detector/, .vcxproj, etc.)
+- src/ + tools/ + pyproject.toml   -> Python GUI + aat / yolo_annotator packages
+- engine/                          -> Pre-built C++ TensorRT worker + required DLLs (vendored runtime)
+- engine-src/                      -> Full source to rebuild the C++ engine (worker/, detector/, .vcxproj, etc.)
 
 The final distributable contains everything needed except your .engine model(s) and dataset.
 #>
@@ -37,7 +37,7 @@ if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
 python -m pip install --upgrade pip --quiet
 
 # Install the project and PyInstaller
-python -m pip install -e ".[dev]" --quiet
+python -m pip install -e . --quiet
 
 $hasPyInstaller = python -c "import importlib.util; print([bool(importlib.util.find_spec('PyInstaller'))][0])" 2>$null
 if ($hasPyInstaller -ne "True") {
@@ -107,12 +107,9 @@ Write-Host "`n[4/4] Bundling C++ TensorRT worker + runtime DLLs..." -ForegroundC
 # After rebuilding the worker, copy the resulting .exe + any new/updated DLLs
 # back into engine/ so the next run of this build script picks them up.
 $EngineSource = Join-Path $Root "engine"
-if (-not (Test-Path (Join-Path $EngineSource "yolo_annotation_worker.exe"))) {
-    # Fallback only for the original development machine that has the 0BS tree.
-    # On any other machine / clean clone this path will not exist and the build
-    # will emit a clear warning (you must populate engine/ first).
-    $EngineSource = "C:\Users\donar\OneDrive\Desktop\0BS\x64\CUDA"
-    Write-Host "Local vendored engine/ not found — falling back to dev path." -ForegroundColor Yellow
+if (-not (Test-Path (Join-Path $EngineSource "yolo_annotation_worker.exe")) -and $env:AAT_ENGINE_RUNTIME) {
+    $EngineSource = $env:AAT_ENGINE_RUNTIME
+    Write-Host "Local vendored engine/ not found; using AAT_ENGINE_RUNTIME." -ForegroundColor Yellow
 }
 
 $WorkerExe = Join-Path $EngineSource "yolo_annotation_worker.exe"

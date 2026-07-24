@@ -1,106 +1,57 @@
-"""Arrington Annotation Tool (AAT) Viewer - detect annotation GUI with AI assist.
+"""Arrington Annotation Tool (AAT) Viewer — modular annotation GUI with AI assist.
 
-This is the primary desktop tool for reviewing, editing, and AI-suggesting YOLO detect labels.
-
-It reuses proven editing/canvas logic while integrating the new modular
-aat.inference + aat.generate stack for engine suggestions.
+This is the primary desktop tool. It reuses proven editing logic while integrating
+the new modular aat.inference stack for "engine → suggestions".
 """
 
 from __future__ import annotations
 
-from math import ceil
 from pathlib import Path
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 from typing import Any
 
 from PIL import Image, ImageTk
+import yaml
 
+from aat.config import get_config
 from aat.dataset import (
+    annotation_root_for_image_root,
+    ensure_annotation_folders,
     guess_label_for_image,
     guess_label_root,
+    prepare_dataset_for_annotation,
+    resolve_label_path,
+    scan_dataset,
     scan_viewer_images,
 )
-from aat.generate import GenerateConfig, generate_detect_dataset
 from aat.inference import get_engine
 from aat.inference.protocol import DetectionEngine
+from aat.io.labels import DetectionBox
 from aat.io.shapes import (
     AnnotationShape,
     IMAGE_EXTENSIONS,
+    parse_annotation_row,
     read_annotation_shapes,
     write_annotation_shapes,
 )
 
+# Bridge to mature editing primitives (will be further extracted over time)
+from aat.annotation import (
+    auto_trace_segment_points,
+    canvas_rect_to_image_rect,
+    remove_shapes_intersecting_rect,
+)
 from yolo_annotator.classes import load_class_metadata  # type: ignore
 
 
 PALETTE = ("#00d084", "#ff4d4f", "#4096ff", "#faad14", "#9254de", "#13c2c2")
-
-
-def label_path_for_view(image_path: str | Path, image_root: str | Path, label_root: str | Path) -> Path:
-    image = Path(image_path).expanduser().resolve()
-    image_base = Path(image_root).expanduser().resolve()
-    labels = Path(label_root).expanduser().resolve()
-    relative = image.relative_to(image_base)
-    direct = labels / relative.with_suffix(".txt")
-    if direct.exists():
-        return direct
-    parts = list(relative.parts)
-    for index in range(len(parts) - 1, -1, -1):
-        if parts[index].lower() == "images":
-            parts[index] = "labels"
-            return labels / Path(*parts).with_suffix(".txt")
-    return direct
-
-
-def canvas_rect_to_image_rect(
-    start: tuple[float, float],
-    end: tuple[float, float],
-    transform: dict[str, float],
-    *,
-    image_width: int,
-    image_height: int,
-) -> tuple[int, int, int, int]:
-    scale = float(transform["scale"])
-    if scale <= 0:
-        raise ValueError("Canvas transform scale must be positive")
-    canvas_x1, canvas_x2 = sorted((float(start[0]), float(end[0])))
-    canvas_y1, canvas_y2 = sorted((float(start[1]), float(end[1])))
-    x1 = int(max(0, min(image_width, (canvas_x1 - float(transform["x"])) / scale)))
-    y1 = int(max(0, min(image_height, (canvas_y1 - float(transform["y"])) / scale)))
-    x2 = int(max(0, min(image_width, ceil((canvas_x2 - float(transform["x"])) / scale))))
-    y2 = int(max(0, min(image_height, ceil((canvas_y2 - float(transform["y"])) / scale))))
-    return x1, y1, x2, y2
-
-
-def remove_shapes_intersecting_rect(
-    shapes: list[AnnotationShape],
-    rect: tuple[int, int, int, int],
-) -> tuple[list[AnnotationShape], int]:
-    kept: list[AnnotationShape] = []
-    removed = 0
-    for shape in shapes:
-        if _shape_center_inside_rect(shape, rect):
-            removed += 1
-        else:
-            kept.append(shape)
-    return kept, removed
-
-
-def _shape_center_inside_rect(shape: AnnotationShape, rect: tuple[int, int, int, int]) -> bool:
-    if not shape.points:
-        return False
-    x1, y1, x2, y2 = rect
-    xs = [point[0] for point in shape.points]
-    ys = [point[1] for point in shape.points]
-    center_x = (min(xs) + max(xs)) / 2.0
-    center_y = (min(ys) + max(ys)) / 2.0
-    return x1 <= center_x <= x2 and y1 <= center_y <= y2
+MAX_LISTBOX_IMAGES = 5000
 
 
 class AATViewerApp:
-    """Main Arrington Annotation Tool viewer window with engine integration."""
+    """Main Arrington Annotation Tool viewer with engine integration."""
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
@@ -108,166 +59,93 @@ class AATViewerApp:
 
         self.single_image_var = tk.StringVar()
         self.single_label_var = tk.StringVar()
+        self.dataset_root_var = tk.StringVar()
         self.image_root_var = tk.StringVar()
         self.label_root_var = tk.StringVar()
         self.data_yaml_var = tk.StringVar()
+        self.folder_status_var = tk.StringVar(value="No added folders")
 
-        # NEW: Engine / AI Assist
-        self.backend_var = tk.StringVar(value="worker")
+        # AI Assist
         self.engine_path_var = tk.StringVar()
-        self.worker_path_var = tk.StringVar()
-        self.output_root_var = tk.StringVar()
-        self.manual_classes_var = tk.StringVar()
-        self.confidence_var = tk.StringVar(value="0.25")
-        self.iou_var = tk.StringVar(value="0.45")
-        self.batch_size_var = tk.StringVar(value="16")
         self.engine_status_var = tk.StringVar(value="No engine loaded")
         self.current_engine: DetectionEngine | None = None
-        self.worker_thread: threading.Thread | None = None
 
         self.editor_mode_var = tk.StringVar(value="add")
         self.edit_class_var = tk.StringVar(value="0")
-        self.status_var = tk.StringVar(value="Choose image and label folders or load a model for AI assist.")
+        self.trace_threshold_var = tk.StringVar(value="18")
+        self.status_var = tk.StringVar(value="Choose images or load a model for AI suggestions.")
         self.position_var = tk.StringVar(value="0 / 0")
 
         self.images: list = []
+        self.image_folder_roots: list[Path] = []
+        self.annotation_folder_roots: list[Path] = []
+        self.displayed_image_count = 0
+        self.loading_images = False
+        self.batch_annotation_running = False
+        self.busy_dialog = None
+        self.busy_label = None
+        self.busy_progress = None
         self.index = -1
         self.class_names: list[str] = []
+        self.annotation_task: str | None = None
         self.single_image_mode = False
-        self.current_photo: ImageTk.PhotoImage | None = None
-        self.current_transform: dict[str, float] | None = None
+        self.current_photo = None
+        self.current_transform = None
         self.current_shapes: list[AnnotationShape] = []
-        self.current_image_path: Any = None
-        self.current_label_path: Any = None
-        self.current_image_size: tuple[int, int] | None = None
+        self.current_image_path = None
+        self.current_label_path = None
+        self.current_image_size = None
         self.dirty = False
-        self.selection_start: tuple[float, float] | None = None
-        self.selection_rect_id: int | None = None
+        self.selection_start = None
+        self.selection_rect_id = None
 
         self._build_layout()
-        self._apply_smart_defaults()
         self.root.bind("<Left>", lambda _e: self.previous_image())
         self.root.bind("<Right>", lambda _e: self.next_image())
 
-    def _apply_smart_defaults(self) -> None:
-        """Auto-detect a usable C++ worker when the path field is still empty.
-
-        Preference order (first existing wins):
-        1. Bundled next to the frozen exe or in ./engine/ (what the build script produces)
-        2. Classic 0BS dev location (for running from source during development)
-        """
-        if self.worker_path_var.get().strip():
-            return  # user or previous logic already set one
-
-        import sys
-
-        candidates: list[Path] = []
-
-        if getattr(sys, "frozen", False):
-            # Running from PyInstaller onedir bundle
-            base = Path(sys.executable).resolve().parent
-            candidates.extend([
-                base / "yolo_annotation_worker.exe",
-                base / "engine" / "yolo_annotation_worker.exe",
-            ])
-        else:
-            # Dev run (python tools/aat_viewer_app.py or -m)
-            # Look relative to the AAT workspace first, then the well-known 0BS build output
-            here = Path(__file__).resolve()
-            # Walk up a few levels to find possible "engine" or root
-            for up in [here] + list(here.parents)[:5]:
-                candidates.append(up / "yolo_annotation_worker.exe")
-                candidates.append(up / "engine" / "yolo_annotation_worker.exe")
-                candidates.append(up / "build" / "Arrington Annotation Tool" / "engine" / "yolo_annotation_worker.exe")
-
-        # Final dev convenience fallback (only used when running from source
-        # on the original development machine that also contains the 0BS tree).
-        # On a normal machine after `build.ps1`, the earlier relative-to-bundle
-        # and relative-to-workspace checks will have already found engine/ inside AAT.
-        candidates.append(Path(r"C:\Users\donar\OneDrive\Desktop\0BS\x64\CUDA\yolo_annotation_worker.exe"))
-
-        for cand in candidates:
-            try:
-                if cand and cand.exists():
-                    self.worker_path_var.set(str(cand))
-                    return
-            except Exception:
-                pass
-
-    # ---------- Layout ----------
-
-    def _build_layout(self) -> None:
+    def _build_layout(self):
         self.root.columnconfigure(0, weight=1)
         self.root.rowconfigure(3, weight=1)
 
-        # Paths
         paths = ttk.LabelFrame(self.root, text="Image and Labels")
         paths.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 4))
         paths.columnconfigure(1, weight=1)
+        self._path_row(paths, 0, "Dataset Root", self.dataset_root_var, self.choose_dataset_root)
+        self._path_row(paths, 1, "Image File", self.single_image_var, self.choose_single_image)
+        self._path_row(paths, 2, "Label File", self.single_label_var, self.choose_single_label)
+        self._folder_row(paths, 3, "Images Folder", self.image_root_var, self.choose_images, self.add_image_folder)
+        self._folder_row(paths, 4, "Annotations Folder", self.label_root_var, self.choose_labels, self.add_annotation_folder)
+        self._path_row(paths, 5, "data.yaml", self.data_yaml_var, self.choose_data_yaml)
+        ttk.Label(paths, textvariable=self.folder_status_var).grid(row=6, column=1, sticky="w", padx=8, pady=(0, 4))
+        ttk.Button(paths, text="Clear Added", command=self.clear_added_folders).grid(row=6, column=2, sticky="ew", padx=8, pady=(0, 4))
+        ttk.Button(paths, text="Auto Setup", command=self.auto_setup_annotations).grid(row=6, column=3, sticky="ew", padx=8, pady=(0, 4))
 
-        self._path_row(paths, 0, "Image File", self.single_image_var, self.choose_single_image)
-        self._path_row(paths, 1, "Label File", self.single_label_var, self.choose_single_label)
-        self._path_row(paths, 2, "Images Folder", self.image_root_var, self.choose_images)
-        self._path_row(paths, 3, "Labels Folder", self.label_root_var, self.choose_labels)
-        self._path_row(paths, 4, "data.yaml", self.data_yaml_var, self.choose_data_yaml)
-
-        # Detect label editor
-        editor = ttk.LabelFrame(self.root, text="Detect Label Editor")
+        editor = ttk.LabelFrame(self.root, text="Segment Editor")
         editor.grid(row=1, column=0, sticky="ew", padx=10, pady=4)
-        for c in range(7):
+        for c in range(8):
             editor.columnconfigure(c, weight=1)
+        ttk.Label(editor, text="Mode").grid(row=0, column=0, sticky="w", padx=8)
+        ttk.Combobox(editor, textvariable=self.editor_mode_var, values=("add", "remove"), state="readonly", width=10).grid(row=0, column=1, sticky="ew", padx=8)
+        ttk.Label(editor, text="Class ID").grid(row=0, column=2, sticky="w", padx=8)
+        ttk.Entry(editor, textvariable=self.edit_class_var, width=8).grid(row=0, column=3, sticky="ew", padx=8)
+        ttk.Label(editor, text="Trace Threshold").grid(row=0, column=4, sticky="w", padx=8)
+        ttk.Entry(editor, textvariable=self.trace_threshold_var, width=8).grid(row=0, column=5, sticky="ew", padx=8)
+        ttk.Button(editor, text="Save", command=self.save_current).grid(row=0, column=6, sticky="ew", padx=8)
 
-        ttk.Label(editor, text="Mode").grid(row=0, column=0, sticky="w", padx=8, pady=6)
-        ttk.Combobox(editor, textvariable=self.editor_mode_var, values=("add", "remove"),
-                     state="readonly", width=10).grid(row=0, column=1, sticky="ew", padx=8, pady=6)
-        ttk.Label(editor, text="Class ID").grid(row=0, column=2, sticky="w", padx=8, pady=6)
-        ttk.Entry(editor, textvariable=self.edit_class_var, width=8).grid(row=0, column=3, sticky="ew", padx=8, pady=6)
-        ttk.Button(editor, text="Save", command=self.save_current).grid(row=0, column=4, sticky="ew", padx=8, pady=6)
-
-        # NEW: AI Assist / Engine panel (the modular AAT differentiator)
-        ai = ttk.LabelFrame(self.root, text="AI Assist - Detect Annotation")
+        # Engine annotation panel
+        ai = ttk.LabelFrame(self.root, text="Engine Annotation")
         ai.grid(row=2, column=0, sticky="ew", padx=10, pady=(4, 6))
-        ai.columnconfigure(3, weight=1)
-        ai.columnconfigure(6, weight=1)
+        ai.columnconfigure(1, weight=1)
+        ttk.Label(ai, text="Model / Engine").grid(row=0, column=0, sticky="w", padx=8)
+        ttk.Entry(ai, textvariable=self.engine_path_var).grid(row=0, column=1, sticky="ew", padx=4)
+        ttk.Button(ai, text="Browse", command=self.choose_engine).grid(row=0, column=2, padx=4)
+        ttk.Button(ai, text="Load Engine", command=self.load_engine).grid(row=0, column=3, padx=4)
+        ttk.Button(ai, text="Auto Setup", command=self.auto_setup_annotations).grid(row=1, column=0, sticky="ew", padx=4, pady=(4, 2))
+        ttk.Button(ai, text="Annotate Current Image", command=self.suggest_current).grid(row=1, column=1, sticky="ew", padx=4, pady=(4, 2))
+        ttk.Button(ai, text="Annotate All Loaded Images", command=self.suggest_all_loaded).grid(row=1, column=2, columnspan=2, sticky="ew", padx=4, pady=(4, 2))
+        ttk.Button(ai, text="Auto Setup + Annotate All", command=self.auto_setup_and_annotate_all).grid(row=2, column=1, columnspan=3, sticky="ew", padx=4, pady=(2, 4))
+        ttk.Label(ai, textvariable=self.engine_status_var, foreground="#0066cc").grid(row=3, column=0, columnspan=4, sticky="w", padx=8)
 
-        ttk.Label(ai, text="Backend").grid(row=0, column=0, sticky="w", padx=8, pady=4)
-        ttk.Combobox(
-            ai,
-            textvariable=self.backend_var,
-            values=("worker",),
-            state="readonly",
-            width=12,
-        ).grid(row=0, column=1, sticky="w", padx=4)
-        ttk.Label(ai, text="Model / Engine").grid(row=0, column=2, sticky="w", padx=8, pady=4)
-        ttk.Entry(ai, textvariable=self.engine_path_var).grid(row=0, column=3, sticky="ew", padx=4)
-        ttk.Button(ai, text="Browse", command=self.choose_engine).grid(row=0, column=4, padx=4)
-        ttk.Button(ai, text="Load", command=self.load_engine).grid(row=0, column=5, padx=4)
-        ttk.Button(ai, text="Suggest Current", command=self.suggest_current).grid(row=0, column=6, sticky="ew", padx=4)
-
-        ttk.Label(ai, text="C++ Worker").grid(row=1, column=0, sticky="w", padx=8, pady=4)
-        ttk.Entry(ai, textvariable=self.worker_path_var).grid(row=1, column=1, columnspan=3, sticky="ew", padx=4)
-        ttk.Button(ai, text="Browse", command=self.choose_worker).grid(row=1, column=4, padx=4)
-        ttk.Label(ai, text="Classes").grid(row=1, column=5, sticky="w", padx=8)
-        ttk.Entry(ai, textvariable=self.manual_classes_var).grid(row=1, column=6, sticky="ew", padx=4)
-
-        ttk.Label(ai, text="Output").grid(row=2, column=0, sticky="w", padx=8, pady=4)
-        ttk.Entry(ai, textvariable=self.output_root_var).grid(row=2, column=1, columnspan=3, sticky="ew", padx=4)
-        ttk.Button(ai, text="Browse", command=self.choose_output_root).grid(row=2, column=4, padx=4)
-        ttk.Button(ai, text="Auto Annotate Folder", command=self.auto_annotate_folder).grid(
-            row=2, column=5, columnspan=2, sticky="ew", padx=4
-        )
-
-        numeric = ttk.Frame(ai)
-        numeric.grid(row=3, column=0, columnspan=7, sticky="ew", padx=8, pady=(2, 4))
-        ttk.Label(numeric, text="Conf").pack(side="left")
-        ttk.Entry(numeric, textvariable=self.confidence_var, width=7).pack(side="left", padx=(4, 12))
-        ttk.Label(numeric, text="NMS").pack(side="left")
-        ttk.Entry(numeric, textvariable=self.iou_var, width=7).pack(side="left", padx=(4, 12))
-        ttk.Label(numeric, text="Batch").pack(side="left")
-        ttk.Entry(numeric, textvariable=self.batch_size_var, width=7).pack(side="left", padx=(4, 12))
-        ttk.Label(numeric, textvariable=self.engine_status_var, foreground="#0066cc").pack(side="left", padx=(12, 0))
-
-        # Viewer area
         viewer = ttk.Frame(self.root)
         viewer.grid(row=3, column=0, sticky="nsew", padx=10, pady=4)
         viewer.columnconfigure(1, weight=1)
@@ -284,11 +162,9 @@ class AATViewerApp:
         self.canvas.bind("<B1-Motion>", self._selection_motion)
         self.canvas.bind("<ButtonRelease-1>", self._selection_release)
 
-        # Bottom actions
         actions = ttk.Frame(self.root)
         actions.grid(row=4, column=0, sticky="ew", padx=10, pady=(4, 10))
         actions.columnconfigure(0, weight=1)
-
         ttk.Label(actions, textvariable=self.status_var).grid(row=0, column=0, sticky="w")
         ttk.Button(actions, text="Load Image", command=self.load_single_image).grid(row=0, column=1, padx=4)
         ttk.Button(actions, text="Load Folder", command=self.load_images).grid(row=0, column=2, padx=4)
@@ -296,194 +172,165 @@ class AATViewerApp:
         ttk.Label(actions, textvariable=self.position_var).grid(row=0, column=4, padx=8)
         ttk.Button(actions, text="Next", command=self.next_image).grid(row=0, column=5, padx=4)
 
-    def _path_row(self, parent: ttk.Frame, row: int, label: str, variable: tk.StringVar, command: Any) -> None:
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8, pady=4)
-        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=8, pady=4)
-        ttk.Button(parent, text="Browse", command=command).grid(row=row, column=2, sticky="ew", padx=8, pady=4)
+    def _path_row(self, parent, row, label, variable, command):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8)
+        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=8)
+        ttk.Button(parent, text="Browse", command=command).grid(row=row, column=2, sticky="ew", padx=8)
 
-    # ---------- Engine / AI integration (new modular feature) ----------
+    def _folder_row(self, parent, row, label, variable, browse_command, add_command):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", padx=8)
+        ttk.Entry(parent, textvariable=variable).grid(row=row, column=1, sticky="ew", padx=8)
+        ttk.Button(parent, text="Browse", command=browse_command).grid(row=row, column=2, sticky="ew", padx=8)
+        ttk.Button(parent, text="Add", command=add_command).grid(row=row, column=3, sticky="ew", padx=8)
 
-    def choose_engine(self) -> None:
-        selected = filedialog.askopenfilename(
-            title="Select model (.pt, .engine, .onnx)",
-            filetypes=[("Models", "*.pt *.engine *.onnx"), ("All files", "*.*")],
-        )
+    # === AI Engine Integration (the modular AAT superpower) ===
+    def choose_engine(self):
+        selected = filedialog.askopenfilename(title="Select model", filetypes=[("Models", "*.pt *.engine *.onnx"), ("All", "*.*")])
         if selected:
             self.engine_path_var.set(selected)
 
-    def choose_worker(self) -> None:
-        selected = filedialog.askopenfilename(
-            title="Select C++ TensorRT worker executable",
-            filetypes=[("Executable", "*.exe"), ("All files", "*.*")],
-        )
-        if selected:
-            self.worker_path_var.set(selected)
-
-    def choose_output_root(self) -> None:
-        selected = filedialog.askdirectory(title="Select output dataset folder", initialdir=self.output_root_var.get() or None)
-        if selected:
-            self.output_root_var.set(selected)
-
-    def load_engine(self) -> None:
+    def load_engine(self):
         path = self.engine_path_var.get().strip()
         if not path:
             messagebox.showwarning("AAT Viewer", "Choose a model file first.")
             return
         try:
-            close = getattr(self.current_engine, "close", None)
-            if close:
-                close()
-            backend = self.backend_var.get()
-            kwargs = self._engine_kwargs()
-            self.current_engine = get_engine(path, backend=backend, **kwargs)
+            engine_kwargs: dict[str, Any] = {}
+            if Path(path).suffix.lower() == ".engine":
+                if self.data_yaml_var.get().strip():
+                    self._load_data_yaml_metadata()
+                if self.class_names:
+                    engine_kwargs["names"] = self.class_names
+            self.current_engine = get_engine(path, **engine_kwargs)
             names = getattr(self.current_engine, "names", []) or []
-            self.engine_status_var.set(f"Loaded: {Path(path).name}  ({len(names)} classes)")
-            self.status_var.set(f"Engine ready - click Suggest Current or Auto Annotate Folder. {len(names)} classes")
+            self.engine_status_var.set(f"Loaded: {Path(path).name} ({len(names)} classes)")
         except Exception as exc:
             self.current_engine = None
             self.engine_status_var.set("Failed to load engine")
-            messagebox.showerror("AAT Viewer - Engine Load Failed", str(exc))
+            messagebox.showerror("AAT Viewer — Engine Load Failed", str(exc))
 
-    def suggest_current(self) -> None:
+    def suggest_current(self):
         if self.index < 0 or self.index >= len(self.images):
             messagebox.showinfo("AAT Viewer", "Load an image first.")
             return
         if self.current_engine is None:
             if not self.engine_path_var.get():
                 self.choose_engine()
-            if not self.engine_path_var.get():
-                return
-            self.load_engine()
+            if self.engine_path_var.get():
+                self.load_engine()
             if self.current_engine is None:
                 return
 
         image_path = self.images[self.index]
         try:
-            preds = self.current_engine.predict(
-                [image_path],
-                conf=float(self.confidence_var.get()),
-                iou=float(self.iou_var.get()),
-                batch_size=max(1, int(self.batch_size_var.get())),
-            )
+            preds = self.current_engine.predict([image_path])
             pred = preds[0] if preds else None
             if not pred or not pred.boxes:
-                messagebox.showinfo("AAT Viewer", "Engine returned no detections on this image.")
+                messagebox.showinfo("AAT Viewer", "Engine returned no detections.")
                 return
 
             added = 0
-            for box in pred.boxes:
-                # Convert model output pixels to an AnnotationShape rectangle.
-                x1, y1 = box.x, box.y
-                x2 = box.x + box.width
-                y2 = box.y + box.height
-                shape = AnnotationShape(
-                    class_id=box.class_id,
-                    kind="detect",
-                    points=[(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
-                )
+            for shape in self._shapes_from_boxes(pred.boxes):
                 self.current_shapes.append(shape)
                 added += 1
-
             self.dirty = True
             self.render_current()
-            self.status_var.set(f"Added {added} suggestion(s) from engine. Remember to Save.")
+            self.status_var.set(f"Added {added} engine annotation(s). Save when ready.")
         except Exception as exc:
-            messagebox.showerror("AAT Viewer - Suggest Failed", str(exc))
+            messagebox.showerror("AAT Viewer - Annotation Failed", str(exc))
 
-    def auto_annotate_folder(self) -> None:
-        if self.worker_thread is not None and self.worker_thread.is_alive():
-            messagebox.showinfo("AAT Viewer", "Auto annotation is already running.")
+    def suggest_all_loaded(self):
+        if self.loading_images:
+            messagebox.showinfo("AAT Viewer", "Images are still loading. Annotation will be available when loading finishes.")
             return
-        if not self.image_root_var.get().strip():
-            messagebox.showwarning("AAT Viewer", "Choose an Images Folder first.")
+        if self.batch_annotation_running:
+            messagebox.showinfo("AAT Viewer", "Batch annotation is already running.")
             return
-        if not self.output_root_var.get().strip():
-            messagebox.showwarning("AAT Viewer", "Choose an Output folder first.")
+        if not self.images:
+            messagebox.showinfo("AAT Viewer", "Load a dataset or folder first.")
             return
-        if not self.engine_path_var.get().strip():
-            messagebox.showwarning("AAT Viewer", "Choose a model or TensorRT engine first.")
+        if self.current_engine is None:
+            if not self.engine_path_var.get():
+                self.choose_engine()
+            if self.engine_path_var.get():
+                self.load_engine()
+            if self.current_engine is None:
+                return
+        total = len(self.images)
+        if not messagebox.askyesno(
+            "AAT Viewer",
+            f"Write AI annotations for {total} image(s)? Existing label files will be replaced.",
+        ):
             return
-        try:
-            config = self._generate_config()
-        except Exception as exc:
-            messagebox.showerror("AAT Viewer", str(exc))
-            return
-        self.status_var.set("Auto annotation running...")
-        self.worker_thread = threading.Thread(target=self._run_auto_annotate, args=(config,), daemon=True)
-        self.worker_thread.start()
 
-    def _run_auto_annotate(self, config: GenerateConfig) -> None:
-        try:
-            result = generate_detect_dataset(config, progress=self._annotation_progress)
-        except Exception as exc:
-            self.root.after(0, lambda: messagebox.showerror("AAT Viewer - Auto Annotate Failed", str(exc)))
-            self.root.after(0, lambda: self.status_var.set("Auto annotation failed."))
-            return
-        self.root.after(
-            0,
-            lambda: self.status_var.set(
-                f"Auto annotation complete: {result.processed} images, {result.total_detections} boxes, {result.failed} failed."
-            ),
+        images = [Path(image) for image in self.images]
+        engine = self.current_engine
+        label_context = self._label_context()
+        annotation_task = self.annotation_task
+        batch_size = 8
+
+        self.batch_annotation_running = True
+        self._show_busy_dialog("Annotating Images", f"Starting annotation for {total} image(s)...")
+        self.status_var.set(f"Starting annotation for {total} image(s)...")
+
+        def worker():
+            written = 0
+            failed = 0
+            detections = 0
+            try:
+                for start in range(0, total, batch_size):
+                    batch = images[start : start + batch_size]
+                    end = min(start + len(batch), total)
+                    self.root.after(0, lambda s=start + 1, e=end: self._update_busy_dialog(f"Annotating {s}-{e} / {total}..."))
+                    preds = engine.predict(batch)
+                    by_path = {Path(pred.image_path).resolve(): pred for pred in preds}
+                    for image_path in batch:
+                        pred = by_path.get(Path(image_path).resolve())
+                        if pred is None or pred.error:
+                            failed += 1
+                            continue
+                        label_path = self._label_path_from_context(image_path, label_context)
+                        with Image.open(image_path) as image:
+                            width, height = image.size
+                        shapes = self._shapes_from_boxes(pred.boxes)
+                        write_annotation_shapes(label_path, shapes, image_width=width, image_height=height, task=annotation_task)
+                        detections += len(shapes)
+                        written += 1
+            except Exception as exc:
+                self.root.after(0, lambda exc=exc: self._finish_batch_annotation_error(exc))
+                return
+            self.root.after(0, lambda: self._finish_batch_annotation(total, written, detections, failed))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_batch_annotation_error(self, error: Exception):
+        self.batch_annotation_running = False
+        self._close_busy_dialog()
+        self.status_var.set("Batch annotation failed.")
+        messagebox.showerror("AAT Viewer - Batch Annotation Failed", str(error))
+
+    def _finish_batch_annotation(self, total: int, written: int, detections: int, failed: int):
+        self.batch_annotation_running = False
+        self._close_busy_dialog()
+        if 0 <= self.index < len(self.images):
+            self.render_current(force_reload=True)
+        self.status_var.set(f"Saved annotations for {written}/{total} image(s), {detections} detection(s), {failed} failed.")
+        messagebox.showinfo(
+            "AAT Viewer",
+            f"Annotation complete.\n\n"
+            f"Images written: {written}/{total}\n"
+            f"Detections: {detections}\n"
+            f"Failed: {failed}",
         )
 
-    def _annotation_progress(self, event: dict[str, Any]) -> None:
-        if "error" in event:
-            self.root.after(0, lambda: self.status_var.set(f"Failed: {event.get('image')} - {event.get('error')}"))
-            return
-        self.root.after(
-            0,
-            lambda: self.status_var.set(
-                f"Annotated {event.get('processed')} images - {event.get('dets')} detections on {Path(str(event.get('image'))).name}"
-            ),
-        )
+    # === Rest of viewer (adapted) ===
+    def choose_dataset_root(self):
+        sel = filedialog.askdirectory(title="Select dataset root")
+        if sel:
+            self._set_dataset_root(Path(sel))
 
-    def _engine_kwargs(self) -> dict[str, Any]:
-        kwargs: dict[str, Any] = {
-            "confidence": float(self.confidence_var.get()),
-            "iou": float(self.iou_var.get()),
-            "batch_size": max(1, int(self.batch_size_var.get())),
-        }
-        if self.backend_var.get() == "worker":
-            worker = self.worker_path_var.get().strip()
-            if not worker:
-                raise ValueError("Choose the C++ worker executable for worker backend.")
-            kwargs["worker_command"] = [worker]
-            names = self._active_class_names()
-            if names:
-                kwargs["names"] = names
-        return kwargs
-
-    def _generate_config(self) -> GenerateConfig:
-        return GenerateConfig(
-            images_root=Path(self.image_root_var.get()).expanduser(),
-            model_path=Path(self.engine_path_var.get()).expanduser(),
-            output_root=Path(self.output_root_var.get()).expanduser(),
-            backend=self.backend_var.get(),
-            worker_command=[self.worker_path_var.get().strip()] if self.backend_var.get() == "worker" else None,
-            class_names=self._active_class_names() or None,
-            confidence=float(self.confidence_var.get()),
-            iou=float(self.iou_var.get()),
-            batch_size=max(1, int(self.batch_size_var.get())),
-            force=True,
-        )
-
-    def _active_class_names(self) -> list[str]:
-        if self.class_names:
-            return list(self.class_names)
-        text = self.manual_classes_var.get().strip()
-        if not text:
-            return []
-        if "\n" in text:
-            return [line.strip() for line in text.splitlines() if line.strip()]
-        return [item.strip() for item in text.split(",") if item.strip()]
-
-    # ---------- Rest of the viewer (adapted from original, using aat.io where possible) ----------
-
-    def choose_single_image(self) -> None:
-        selected = filedialog.askopenfilename(
-            title="Select image",
-            filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.webp"), ("All files", "*.*")],
-        )
+    def choose_single_image(self):
+        selected = filedialog.askopenfilename(title="Select image", filetypes=[("Images", "*.jpg *.jpeg *.png *.bmp *.webp"), ("All", "*.*")])
         if selected:
             p = selected
             self.single_image_var.set(p)
@@ -494,31 +341,137 @@ class AATViewerApp:
             if not self.image_root_var.get():
                 self.image_root_var.set(str(Path(p).parent))
 
-    def choose_single_label(self) -> None:
-        sel = filedialog.askopenfilename(title="Select label file", filetypes=[("YOLO labels", "*.txt"), ("All", "*.*")])
+    def choose_single_label(self):
+        sel = filedialog.askopenfilename(title="Select label", filetypes=[("YOLO labels", "*.txt"), ("All", "*.*")])
         if sel:
             self.single_label_var.set(sel)
 
-    def choose_images(self) -> None:
+    def choose_images(self):
         sel = filedialog.askdirectory(title="Select image folder")
         if sel:
             self.image_root_var.set(sel)
-            guess = guess_label_root(Path(sel))
-            if guess and not self.label_root_var.get():
-                self.label_root_var.set(str(guess))
+            label_root = guess_label_root(Path(sel)) or annotation_root_for_image_root(Path(sel))
+            if not self.label_root_var.get():
+                self.label_root_var.set(str(label_root))
 
-    def choose_labels(self) -> None:
+    def choose_labels(self):
         sel = filedialog.askdirectory(title="Select labels folder")
         if sel:
             self.label_root_var.set(sel)
 
-    def choose_data_yaml(self) -> None:
+    def choose_data_yaml(self):
         sel = filedialog.askopenfilename(title="Select data.yaml", filetypes=[("YAML", "*.yaml *.yml"), ("All", "*.*")])
         if sel:
             self.data_yaml_var.set(sel)
+            if not self.dataset_root_var.get():
+                self.dataset_root_var.set(str(Path(sel).parent))
             self._load_data_yaml_metadata()
 
-    def load_single_image(self) -> None:
+    def add_image_folder(self):
+        raw = self.image_root_var.get().strip()
+        if not raw:
+            self.choose_images()
+            raw = self.image_root_var.get().strip()
+        if not raw:
+            return
+        root = Path(raw).expanduser().resolve()
+        if not root.is_dir():
+            messagebox.showerror("AAT Viewer", f"Image folder not found:\n{root}")
+            return
+        if root not in self.image_folder_roots:
+            self.image_folder_roots.append(root)
+        if not self.label_root_var.get():
+            self.label_root_var.set(str(annotation_root_for_image_root(root)))
+        self._refresh_folder_status()
+
+    def add_annotation_folder(self):
+        raw = self.label_root_var.get().strip()
+        if not raw:
+            self.choose_labels()
+            raw = self.label_root_var.get().strip()
+        if not raw:
+            return
+        root = Path(raw).expanduser().resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        if root not in self.annotation_folder_roots:
+            self.annotation_folder_roots.append(root)
+        self._refresh_folder_status()
+
+    def clear_added_folders(self):
+        self.image_folder_roots.clear()
+        self.annotation_folder_roots.clear()
+        self._refresh_folder_status()
+
+    def auto_setup_annotations(self):
+        self._auto_setup_annotations(run_annotation=False)
+
+    def auto_setup_and_annotate_all(self):
+        self._auto_setup_annotations(run_annotation=True)
+
+    def _auto_setup_annotations(self, *, run_annotation: bool):
+        root_text = self.dataset_root_var.get().strip()
+        if not root_text:
+            selected = filedialog.askdirectory(title="Select dataset root")
+            if not selected:
+                return
+            root_text = selected
+            self.dataset_root_var.set(root_text)
+
+        root = Path(root_text).expanduser().resolve()
+        if not root.is_dir():
+            messagebox.showerror("AAT Viewer", f"Dataset folder not found:\n{root}")
+            return
+
+        if self.current_engine is None or run_annotation:
+            if not self.engine_path_var.get().strip():
+                self.choose_engine()
+            if self.engine_path_var.get().strip():
+                self.load_engine()
+            if self.current_engine is None:
+                messagebox.showinfo("AAT Viewer", "Load a model or engine before auto setup.")
+                return
+
+        names = self._class_names_for_setup()
+        if not names:
+            return
+
+        try:
+            result = prepare_dataset_for_annotation(root, names=names)
+        except Exception as exc:
+            messagebox.showerror("AAT Viewer", f"Auto setup failed:\n{exc}")
+            return
+
+        self.data_yaml_var.set(str(result.data_yaml))
+        self.annotation_folder_roots = result.label_roots
+        self._refresh_folder_status()
+        self._load_data_yaml_metadata()
+
+        # Reload engine metadata after writing data.yaml so TensorRT gets the class count.
+        if self.engine_path_var.get().strip():
+            self.current_engine = None
+            self.load_engine()
+            if self.current_engine is None:
+                return
+
+        self.status_var.set(
+            f"Setup complete: {len(result.image_roots)} image root(s), {len(result.label_roots)} annotation folder(s)."
+        )
+        def after_loaded():
+            if run_annotation:
+                self.suggest_all_loaded()
+                return
+            if messagebox.askyesno(
+                "AAT Viewer",
+                f"Annotation setup complete.\n\n"
+                f"data.yaml: {result.data_yaml}\n"
+                f"Annotation folders: {len(result.label_roots)}\n\n"
+                "Run engine annotation for all loaded images now?",
+            ):
+                self.suggest_all_loaded()
+
+        self._start_load_images(after_load=after_loaded)
+
+    def load_single_image(self):
         if not self._confirm_discard():
             return
         try:
@@ -530,7 +483,6 @@ class AATViewerApp:
         except Exception as e:
             messagebox.showerror("AAT Viewer", str(e))
             return
-
         self.single_image_mode = True
         self.images = [p]
         self.index = 0
@@ -539,49 +491,118 @@ class AATViewerApp:
         self.image_list.selection_set(0)
         self.render_current(force_reload=True)
 
-    def load_images(self) -> None:
+    def load_images(self):
         if not self._confirm_discard():
             return
-        try:
-            self.images = scan_viewer_images(self.image_root_var.get())
-            if self.data_yaml_var.get():
-                self._load_data_yaml_metadata()
-        except Exception as e:
-            messagebox.showerror("AAT Viewer", str(e))
+        self._start_load_images()
+
+    def _start_load_images(self, after_load=None):
+        if self.loading_images:
+            self.status_var.set("Still loading images...")
             return
-
-        self.single_image_mode = False
+        self.loading_images = True
+        self._show_busy_dialog("Loading Images", "Scanning image folders...")
+        self.status_var.set("Scanning image folders...")
         self.image_list.delete(0, "end")
-        root = Path(self.image_root_var.get()).expanduser().resolve()
-        for img in self.images:
-            try:
-                self.image_list.insert("end", str(img.relative_to(root)))
-            except Exception:
-                self.image_list.insert("end", img.name)
-        self.index = 0 if self.images else -1
-        if self.index >= 0:
-            self.image_list.selection_set(self.index)
-        self.render_current(force_reload=True)
+        self.image_list.insert("end", "Scanning image folders...")
 
-    def previous_image(self) -> None:
+        context = {
+            "dataset_root": self.dataset_root_var.get().strip(),
+            "image_folder_roots": list(self.image_folder_roots),
+            "annotation_folder_roots": list(self.annotation_folder_roots),
+            "image_root": self.image_root_var.get().strip(),
+            "data_yaml": self.data_yaml_var.get().strip(),
+        }
+
+        def worker():
+            try:
+                result = self._collect_images_for_load(context)
+            except Exception as exc:
+                self.root.after(0, lambda exc=exc: self._finish_load_images_error(exc))
+                return
+            self.root.after(0, lambda: self._finish_load_images(result, after_load))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _collect_images_for_load(self, context: dict[str, Any]) -> dict[str, Any]:
+        dataset_root = context["dataset_root"]
+        if dataset_root:
+            root = Path(dataset_root).expanduser().resolve()
+            annotation_roots = ensure_annotation_folders(root)
+            scanned = scan_dataset(root)
+            return {
+                "images": [item.path for item in scanned.images],
+                "annotation_roots": annotation_roots,
+                "data_yaml": str(scanned.data_yaml) if scanned.data_yaml else "",
+            }
+
+        roots = context["image_folder_roots"] or (
+            [Path(context["image_root"]).expanduser().resolve()] if context["image_root"] else []
+        )
+        if not roots:
+            raise ValueError("Choose a dataset root or add at least one image folder.")
+        images = [image for root in roots for image in scan_viewer_images(root)]
+        annotation_roots = context["annotation_folder_roots"]
+        if not annotation_roots:
+            annotation_roots = [annotation_root_for_image_root(root) for root in roots]
+            for label_root in annotation_roots:
+                label_root.mkdir(parents=True, exist_ok=True)
+        return {"images": images, "annotation_roots": annotation_roots, "data_yaml": context["data_yaml"]}
+
+    def _finish_load_images_error(self, error: Exception):
+        self.loading_images = False
+        self._close_busy_dialog()
+        self.image_list.delete(0, "end")
+        self.status_var.set("Image loading failed.")
+        messagebox.showerror("AAT Viewer", str(error))
+
+    def _finish_load_images(self, result: dict[str, Any], after_load=None):
+        self.loading_images = False
+        self.single_image_mode = False
+        self.images = result["images"]
+        self.annotation_folder_roots = list(result["annotation_roots"])
+        if result.get("data_yaml") and not self.data_yaml_var.get():
+            self.data_yaml_var.set(result["data_yaml"])
+        self._refresh_folder_status()
+        if self.data_yaml_var.get():
+            self._load_data_yaml_metadata()
+        self.index = 0 if self.images else -1
+        self._populate_image_list()
+        self.render_current(force_reload=True)
+        self._close_busy_dialog()
+        if after_load is not None:
+            after_load()
+
+    def _populate_image_list(self):
+        self.image_list.delete(0, "end")
+        self.displayed_image_count = min(len(self.images), MAX_LISTBOX_IMAGES)
+        for img in self.images[: self.displayed_image_count]:
+            self.image_list.insert("end", self._display_name_for_image(Path(img)))
+        if len(self.images) > self.displayed_image_count:
+            remaining = len(self.images) - self.displayed_image_count
+            self.image_list.insert("end", f"... {remaining} more images loaded for annotation")
+        if self.index >= 0 and self.index < self.displayed_image_count:
+            self.image_list.selection_set(self.index)
+
+    def previous_image(self):
         if not self.images or not self._confirm_discard():
             return
         self.index = max(0, self.index - 1)
         self._sync_list()
         self.render_current(force_reload=True)
 
-    def next_image(self) -> None:
+    def next_image(self):
         if not self.images or not self._confirm_discard():
             return
         self.index = min(len(self.images) - 1, self.index + 1)
         self._sync_list()
         self.render_current(force_reload=True)
 
-    def render_current(self, *, force_reload: bool = False) -> None:
+    def render_current(self, *, force_reload=False):
         self.canvas.delete("all")
         if self.index < 0 or self.index >= len(self.images):
             self.position_var.set("0 / 0")
-            self.canvas.create_text(20, 24, anchor="nw", fill="#dddddd", text="Load images or use AI Suggest after loading an engine.")
+            self.canvas.create_text(20, 24, anchor="nw", fill="#dddddd", text="Load a dataset or folder, then load an engine to annotate images.")
             return
 
         image_path = self.images[self.index]
@@ -595,20 +616,15 @@ class AATViewerApp:
         self.current_transform = tf
         self.canvas.create_image(tf["x"], tf["y"], anchor="nw", image=self.current_photo)
 
-        warnings: list[str] = []
+        warnings = []
         label_path = self._label_path_for_current(image_path)
-
         if force_reload or self.current_image_path != image_path or self.current_label_path != label_path:
-            self.current_shapes = read_annotation_shapes(
-                label_path, image_width=w, image_height=h, task=None, warnings=warnings
-            )
-            self.current_shapes = [self._as_detect_shape(shape) for shape in self.current_shapes]
+            self.current_shapes = read_annotation_shapes(label_path, image_width=w, image_height=h, task=self.annotation_task, warnings=warnings)
             self.dirty = False
 
         self.current_image_path = image_path
         self.current_label_path = label_path
         self.current_image_size = (w, h)
-
         for shape in self.current_shapes:
             self._draw_shape(shape, tf)
 
@@ -619,55 +635,43 @@ class AATViewerApp:
         if warnings:
             self.canvas.create_text(12, 12, anchor="nw", fill="#ffcc00", text=f"Warnings: {len(warnings)}")
 
-    def _draw_shape(self, shape: AnnotationShape, tf: dict[str, float]) -> None:
+    def _draw_shape(self, shape, tf):
         color = PALETTE[shape.class_id % len(PALETTE)]
-        flat: list[float] = []
+        flat = []
         for x, y in shape.points:
             flat.extend([tf["x"] + x * tf["scale"], tf["y"] + y * tf["scale"]])
         self.canvas.create_polygon(flat, outline=color, fill="", width=2)
         if shape.points:
             x, y = shape.points[0]
             name = self.class_names[shape.class_id] if 0 <= shape.class_id < len(self.class_names) else str(shape.class_id)
-            self.canvas.create_text(
-                tf["x"] + x * tf["scale"],
-                tf["y"] + y * tf["scale"] - 10,
-                anchor="sw", fill=color,
-                text=f"{name} ({shape.kind})",
-            )
+            self.canvas.create_text(tf["x"] + x * tf["scale"], tf["y"] + y * tf["scale"] - 10, anchor="sw", fill=color, text=f"{name} ({shape.kind})")
 
-    def save_current(self) -> None:
+    def save_current(self):
         if self.current_label_path is None or self.current_image_size is None:
             messagebox.showwarning("AAT Viewer", "Load an image before saving.")
             return
-        detect_shapes = [self._as_detect_shape(shape) for shape in self.current_shapes]
-        write_annotation_shapes(
-            self.current_label_path,
-            detect_shapes,
-            image_width=self.current_image_size[0],
-            image_height=self.current_image_size[1],
-            task=None,
-        )
-        self.current_shapes = detect_shapes
+        task = self.annotation_task or ("segment" if any(s.kind == "segment" for s in self.current_shapes) else None)
+        write_annotation_shapes(self.current_label_path, self.current_shapes,
+                                image_width=self.current_image_size[0], image_height=self.current_image_size[1], task=task)
+        self.annotation_task = task
         self.dirty = False
         self.render_current()
 
-    # Selection / editing (delegated to the same logic as before)
-    def _selection_press(self, event: tk.Event) -> None:
+    # Selection handlers
+    def _selection_press(self, event):
         if self.current_transform is None or self.current_image_size is None:
             return
         self.selection_start = (float(event.x), float(event.y))
         if self.selection_rect_id is not None:
             self.canvas.delete(self.selection_rect_id)
-        self.selection_rect_id = self.canvas.create_rectangle(
-            event.x, event.y, event.x, event.y, outline="#ffffff", dash=(4, 3), width=2
-        )
+        self.selection_rect_id = self.canvas.create_rectangle(event.x, event.y, event.x, event.y, outline="#ffffff", dash=(4, 3), width=2)
 
-    def _selection_motion(self, event: tk.Event) -> None:
+    def _selection_motion(self, event):
         if self.selection_start is None or self.selection_rect_id is None:
             return
         self.canvas.coords(self.selection_rect_id, self.selection_start[0], self.selection_start[1], event.x, event.y)
 
-    def _selection_release(self, event: tk.Event) -> None:
+    def _selection_release(self, event):
         if self.selection_start is None or self.current_transform is None or self.current_image_size is None:
             return
         start = self.selection_start
@@ -675,41 +679,35 @@ class AATViewerApp:
         if self.selection_rect_id is not None:
             self.canvas.delete(self.selection_rect_id)
             self.selection_rect_id = None
-
         rect = canvas_rect_to_image_rect(start, (float(event.x), float(event.y)), self.current_transform,
                                          image_width=self.current_image_size[0], image_height=self.current_image_size[1])
         if rect[2] - rect[0] < 3 or rect[3] - rect[1] < 3:
             return
-
         if self.editor_mode_var.get() == "remove":
             self._remove_shapes_in_rect(rect)
         else:
-            self._add_detect_from_rect(rect)
+            self._add_segment_from_rect(rect)
 
-    def _add_detect_from_rect(self, rect: tuple[int, int, int, int]) -> None:
+    def _add_segment_from_rect(self, rect):
+        if self.current_image_path is None:
+            return
         try:
             cid = int(self.edit_class_var.get())
+            thresh = float(self.trace_threshold_var.get())
         except ValueError:
-            messagebox.showerror("AAT Viewer", "Class ID must be numeric.")
+            messagebox.showerror("AAT Viewer", "Class ID and threshold must be numeric.")
             return
-
-        x1, y1, x2, y2 = rect
-        self.current_shapes.append(
-            AnnotationShape(
-                class_id=cid,
-                kind="detect",
-                points=[
-                    (float(x1), float(y1)),
-                    (float(x2), float(y1)),
-                    (float(x2), float(y2)),
-                    (float(x1), float(y2)),
-                ],
-            )
-        )
+        with Image.open(self.current_image_path) as src:
+            pts = auto_trace_segment_points(src.convert("RGB"), rect, threshold=thresh)
+        if pts is None:
+            messagebox.showwarning("AAT Viewer", "No traceable foreground found.")
+            return
+        self.annotation_task = "segment"
+        self.current_shapes.append(AnnotationShape(class_id=cid, kind="segment", points=pts))
         self.dirty = True
         self.render_current()
 
-    def _remove_shapes_in_rect(self, rect: tuple[int, int, int, int]) -> None:
+    def _remove_shapes_in_rect(self, rect):
         kept, removed = remove_shapes_intersecting_rect(self.current_shapes, rect)
         if removed <= 0:
             self.status_var.set("No annotation center found inside the box.")
@@ -718,21 +716,24 @@ class AATViewerApp:
         self.dirty = True
         self.render_current()
 
-    # Helpers
-
-    def _confirm_discard(self) -> bool:
+    def _confirm_discard(self):
         if not self.dirty:
             return True
         return messagebox.askyesno("AAT Viewer", "Discard unsaved changes?")
 
-    def _sync_list(self) -> None:
+    def _sync_list(self):
         self.image_list.selection_clear(0, "end")
-        self.image_list.selection_set(self.index)
-        self.image_list.see(self.index)
+        if 0 <= self.index < self.displayed_image_count:
+            self.image_list.selection_set(self.index)
+            self.image_list.see(self.index)
 
-    def _select_from_list(self, _event: object) -> None:
+    def _select_from_list(self, _event):
         sel = self.image_list.curselection()
         if not sel:
+            return
+        if int(sel[0]) >= self.displayed_image_count:
+            self.status_var.set(f"{len(self.images)} images loaded. Use Previous/Next or Annotate All Loaded Images.")
+            self._sync_list()
             return
         if not self._confirm_discard():
             self._sync_list()
@@ -740,45 +741,136 @@ class AATViewerApp:
         self.index = int(sel[0])
         self.render_current(force_reload=True)
 
-    def _label_path_for_current(self, image_path: Any) -> Any:
-        if self.single_image_mode and self.single_label_var.get():
-            return self.single_label_var.get()
-        if self.single_image_mode:
-            g = guess_label_for_image(Path(image_path))
-            return g or Path(image_path).with_suffix(".txt")
-        return label_path_for_view(image_path, self.image_root_var.get(), self.label_root_var.get())
+    def _label_path_for_current(self, image_path):
+        return self._label_path_for_image(Path(image_path))
 
-    def _load_data_yaml_metadata(self) -> None:
+    def _label_path_for_image(self, image_path: Path):
+        return self._label_path_from_context(Path(image_path), self._label_context())
+
+    def _label_context(self) -> dict[str, Any]:
+        return {
+            "single_image_mode": self.single_image_mode,
+            "single_label": self.single_label_var.get().strip(),
+            "dataset_root": self.dataset_root_var.get().strip(),
+            "image_folder_roots": list(self.image_folder_roots),
+            "annotation_folder_roots": list(self.annotation_folder_roots),
+            "image_root": self.image_root_var.get().strip(),
+            "label_root": self.label_root_var.get().strip(),
+        }
+
+    def _label_path_from_context(self, image_path: Path, context: dict[str, Any]):
+        if context["single_image_mode"] and context["single_label"]:
+            return context["single_label"]
+        if context["single_image_mode"]:
+            g = guess_label_for_image(image_path)
+            return g or image_path.with_suffix(".txt")
+        dataset_root = context["dataset_root"] or None
+        if dataset_root:
+            return resolve_label_path(image_path, images_root=Path(dataset_root))
+        folder_match = self._matching_image_folder_in_roots(image_path, context["image_folder_roots"])
+        if folder_match is not None:
+            index, image_root = folder_match
+            annotation_roots = context["annotation_folder_roots"]
+            label_root = annotation_roots[index] if index < len(annotation_roots) else annotation_root_for_image_root(image_root)
+            return resolve_label_path(image_path, images_root=image_root, labels_root=label_root)
+        image_root = context["image_root"] or None
+        label_root = context["label_root"] or None
+        return resolve_label_path(image_path, images_root=Path(image_root) if image_root else None, labels_root=Path(label_root) if label_root else None)
+
+    def _matching_image_folder(self, image_path: Path) -> tuple[int, Path] | None:
+        return self._matching_image_folder_in_roots(image_path, self.image_folder_roots)
+
+    def _matching_image_folder_in_roots(self, image_path: Path, roots: list[Path]) -> tuple[int, Path] | None:
+        resolved = Path(image_path).expanduser().resolve()
+        matches: list[tuple[int, Path]] = []
+        for index, root in enumerate(roots):
+            try:
+                resolved.relative_to(root)
+            except ValueError:
+                continue
+            matches.append((index, root))
+        if not matches:
+            return None
+        return max(matches, key=lambda item: len(item[1].parts))
+
+    def _display_name_for_image(self, image_path: Path) -> str:
+        dataset_root = self.dataset_root_var.get().strip()
+        if dataset_root:
+            try:
+                return str(image_path.relative_to(Path(dataset_root).expanduser().resolve()))
+            except ValueError:
+                pass
+        folder_match = self._matching_image_folder(image_path)
+        if folder_match is not None:
+            _index, root = folder_match
+            try:
+                return str(Path(root.name) / image_path.relative_to(root))
+            except ValueError:
+                pass
+        image_root = self.image_root_var.get().strip()
+        if image_root:
+            try:
+                return str(image_path.relative_to(Path(image_root).expanduser().resolve()))
+            except ValueError:
+                pass
+        return image_path.name
+
+    def _write_prediction_for_image(self, image_path: Path, boxes: list[DetectionBox]) -> int:
+        label_path = self._label_path_for_image(image_path)
+        with Image.open(image_path) as image:
+            width, height = image.size
+        shapes = self._shapes_from_boxes(boxes)
+        write_annotation_shapes(label_path, shapes, image_width=width, image_height=height, task=self.annotation_task)
+        return len(shapes)
+
+    def _shapes_from_boxes(self, boxes: list[DetectionBox]) -> list[AnnotationShape]:
+        shapes: list[AnnotationShape] = []
+        for box in boxes:
+            x1, y1 = box.x, box.y
+            x2 = box.x + box.width
+            y2 = box.y + box.height
+            shapes.append(
+                AnnotationShape(
+                    class_id=box.class_id,
+                    kind="detect",
+                    points=[(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
+                )
+            )
+        return shapes
+
+    def _class_names_for_setup(self) -> list[str] | None:
+        names = list(getattr(self.current_engine, "names", []) or self.class_names or [])
+        if names and not _class_names_look_generic(names):
+            return names
+
+        initial = ", ".join(self.class_names) if self.class_names else ""
+        if not initial and len(names) == 1 and not names[0].startswith("class_"):
+            initial = names[0]
+        text = simpledialog.askstring(
+            "Class Names",
+            "Enter class names for data.yaml, separated by commas or new lines.",
+            initialvalue=initial,
+            parent=self.root,
+        )
+        if text is None:
+            return names or ["class_0"]
+        parsed = [item.strip() for chunk in text.splitlines() for item in chunk.split(",") if item.strip()]
+        if not parsed:
+            messagebox.showwarning("AAT Viewer", "Class names are required to create data.yaml.")
+            return None
+        return parsed
+
+    def _load_data_yaml_metadata(self):
         try:
             meta = load_class_metadata(data_yaml=self.data_yaml_var.get())
             self.class_names = meta.names
+            self.annotation_task = _annotation_task_from_data_yaml(self.data_yaml_var.get())
         except Exception as e:
-            messagebox.showwarning("AAT Viewer", f"Could not load class names:\n{e}")
+            messagebox.showwarning("AAT Viewer", f"Could not load classes:\n{e}")
             self.class_names = []
+            self.annotation_task = None
 
-    def _as_detect_shape(self, shape: AnnotationShape) -> AnnotationShape:
-        if shape.kind == "detect":
-            return shape
-        xs = [point[0] for point in shape.points]
-        ys = [point[1] for point in shape.points]
-        if not xs or not ys:
-            return AnnotationShape(class_id=shape.class_id, kind="detect", points=[])
-        x1, x2 = min(xs), max(xs)
-        y1, y2 = min(ys), max(ys)
-        return AnnotationShape(
-            class_id=shape.class_id,
-            kind="detect",
-            points=[(x1, y1), (x2, y1), (x2, y2), (x1, y2)],
-        )
-
-    # Thin wrappers around the public modular helpers (for minimal internal change)
-    def _guess_label_root(self, image_root: Path) -> Path | None:
-        return guess_label_root(image_root)
-
-    def _guess_label_for_image(self, image_path: Path) -> Path | None:
-        return guess_label_for_image(image_path)
-
-    def _fit_transform(self, iw: int, ih: int, cw: int, ch: int) -> dict[str, float]:
+    def _fit_transform(self, iw, ih, cw, ch):
         cw = max(int(cw), 1)
         ch = max(int(ch), 1)
         scale = min(cw / iw, ch / ih)
@@ -786,8 +878,98 @@ class AATViewerApp:
         dh = ih * scale
         return {"scale": scale, "x": (cw - dw) / 2.0, "y": (ch - dh) / 2.0, "width": dw, "height": dh}
 
+    def _set_dataset_root(self, root: Path):
+        resolved = root.expanduser().resolve()
+        if not resolved.is_dir():
+            messagebox.showerror("AAT Viewer", f"Dataset folder not found:\n{resolved}")
+            return
+        self.dataset_root_var.set(str(resolved))
+        data_yaml = resolved / "data.yaml"
+        if data_yaml.is_file():
+            self.data_yaml_var.set(str(data_yaml))
+            self._load_data_yaml_metadata()
+        try:
+            self.annotation_folder_roots = ensure_annotation_folders(resolved)
+            self._refresh_folder_status()
+        except Exception as exc:
+            messagebox.showwarning("AAT Viewer", f"Could not create annotation folders:\n{exc}")
 
-def main() -> None:
+    def _refresh_folder_status(self):
+        parts = []
+        if self.image_folder_roots:
+            parts.append(f"{len(self.image_folder_roots)} image folder(s)")
+        if self.annotation_folder_roots:
+            parts.append(f"{len(self.annotation_folder_roots)} annotation folder(s)")
+        self.folder_status_var.set(", ".join(parts) if parts else "No added folders")
+
+    def _show_busy_dialog(self, title: str, message: str):
+        if self.busy_dialog is not None and self.busy_dialog.winfo_exists():
+            self._update_busy_dialog(message)
+            return
+        dialog = tk.Toplevel(self.root)
+        dialog.title(title)
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.protocol("WM_DELETE_WINDOW", lambda: None)
+        frame = ttk.Frame(dialog, padding=16)
+        frame.grid(row=0, column=0, sticky="nsew")
+        self.busy_label = ttk.Label(frame, text=message, width=52)
+        self.busy_label.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        self.busy_progress = ttk.Progressbar(frame, mode="indeterminate", length=360)
+        self.busy_progress.grid(row=1, column=0, sticky="ew")
+        self.busy_progress.start(12)
+        self.busy_dialog = dialog
+        self._center_dialog(dialog)
+        dialog.update_idletasks()
+
+    def _update_busy_dialog(self, message: str):
+        self.status_var.set(message)
+        if self.busy_label is not None:
+            self.busy_label.configure(text=message)
+        if self.busy_dialog is not None and self.busy_dialog.winfo_exists():
+            self.busy_dialog.update_idletasks()
+
+    def _close_busy_dialog(self):
+        if self.busy_progress is not None:
+            try:
+                self.busy_progress.stop()
+            except tk.TclError:
+                pass
+        if self.busy_dialog is not None and self.busy_dialog.winfo_exists():
+            self.busy_dialog.destroy()
+        self.busy_dialog = None
+        self.busy_label = None
+        self.busy_progress = None
+
+    def _center_dialog(self, dialog):
+        self.root.update_idletasks()
+        dialog.update_idletasks()
+        root_x = self.root.winfo_rootx()
+        root_y = self.root.winfo_rooty()
+        root_w = max(self.root.winfo_width(), 1)
+        root_h = max(self.root.winfo_height(), 1)
+        dialog_w = dialog.winfo_width()
+        dialog_h = dialog.winfo_height()
+        x = root_x + max(0, (root_w - dialog_w) // 2)
+        y = root_y + max(0, (root_h - dialog_h) // 2)
+        dialog.geometry(f"+{x}+{y}")
+
+
+def _annotation_task_from_data_yaml(path: str | Path) -> str | None:
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    task = str(data.get("task", "")).strip().lower()
+    if task in {"detect", "segment", "obb"}:
+        return task
+    return None
+
+
+def _class_names_look_generic(names: list[str]) -> bool:
+    if not names:
+        return True
+    return all(name == f"class_{index}" for index, name in enumerate(names))
+
+
+def main():
     root = tk.Tk()
     root.geometry("1220x780")
     AATViewerApp(root)
