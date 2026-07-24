@@ -13,6 +13,24 @@ from aat.io.shapes import IMAGE_EXTENSIONS
 SUPPORTED_SPLITS = {"train", "valid", "val", "test"}
 SUPPORTED_SPLIT_ORDER = ("train", "valid", "val", "test")
 
+__all__ = [
+    "DatasetImageRoot",
+    "DatasetKind",
+    "DatasetSetupResult",
+    "ImageItem",
+    "ScannedDataset",
+    "annotation_root_for_image_root",
+    "ensure_annotation_folders",
+    "guess_label_for_image",
+    "guess_label_root",
+    "image_roots_for_dataset",
+    "prepare_dataset_for_annotation",
+    "resolve_label_path",
+    "scan_dataset",
+    "scan_viewer_images",
+    "write_dataset_yaml",
+]
+
 
 class DatasetKind(str, Enum):
     PLAIN_FOLDER = "plain_folder"

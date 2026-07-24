@@ -6,22 +6,23 @@ The heart of "use an engine to make a detect dataset".
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 from collections.abc import Sequence
+from pathlib import Path
 
 from aat.inference.protocol import DetectionEngine, EngineConfig, Prediction
 from aat.inference.ultralytics_engine import UltralyticsDetectionEngine
 from aat.inference.worker_engine import WorkerDetectionEngine
 
 
-def get_engine(model_path: str | Path, backend: str = "auto", **kw):
+def get_engine(model_path: str | Path, backend: str = "auto", **kw: object) -> DetectionEngine:
+    """Factory for available AAT inference backends."""
     model = Path(model_path)
     selected = _select_backend(model, backend)
     if selected == "ultralytics":
-        return UltralyticsDetectionEngine(model_path, **kw)
+        return UltralyticsDetectionEngine(model_path, **kw)  # type: ignore[arg-type]
     if selected == "worker":
         worker_command = kw.pop("worker_command", None) or _default_worker_command()
-        return WorkerDetectionEngine(model_path, worker_command=worker_command, **kw)
+        return WorkerDetectionEngine(model_path, worker_command=worker_command, **kw)  # type: ignore[arg-type]
     raise ValueError(f"Unknown inference backend: {backend}")
 
 

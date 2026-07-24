@@ -1,86 +1,43 @@
-# Arrington Annotation Tool (AAT)
+# Arrington Annotation Tool (AAT) - GUI
 
-**Modular, fast, AI-assisted YOLO annotation for computer vision datasets.**
+This is a clean, self-contained project for building the **Arrington Annotation Tool GUI**.
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+It uses a modern CustomTkinter interface + talks to an external C++ inference worker (TensorRT backend) via NDJSON.
 
-Use a pretrained model (`.pt`, `.engine`, or `.onnx`) to automatically generate high-quality YOLO detection labels, then review, correct, and refine them with a powerful desktop viewer that has **built-in AI suggestions**.
+## Build
 
-## Quick Start
+Run:
 
-```bash
-pip install "arrington-annotation-tool[ultralytics]"
-
-# Generate labels from a strong model
-aat generate --model yolov8n.pt --images ./raw-images --out ./my-dataset --conf 0.2
-
-# Launch the viewer with live AI Assist
-aat view
+```powershell
+.\build.ps1
 ```
 
-In the viewer, use the **AI Assist panel** to load any model and get instant suggestions on any image.
+Output will be in `./build/Arrington Annotation Tool/`
 
-## Features
+This folder is a complete, runnable onedir application (GUI + the full C++ TensorRT inference engine/worker + its DLLs). You only supply the .engine model and your dataset.
 
-- **Engine → Dataset**: One command turns images + a model into a ready-to-train YOLO detection dataset (with confidence metadata).
-- **Live AI in Viewer**: The same engines power "Suggest" buttons directly in the annotation canvas.
-- **Fully Modular**: `import aat` gives you clean, testable primitives.
-- **Detect-first with extensibility**: Strong foundation for bounding boxes today, clean path to OBB and segmentation.
+## Running the built app
 
-## Installation
+1. Take the entire `build/Arrington Annotation Tool/` folder.
+2. Run `Arrington Annotation Tool.exe`
+3. The worker path should be pre-filled (pointing at the bundled `engine/yolo_annotation_worker.exe`).
+4. Choose your `.engine` model and dataset folders.
+5. Use "Load" and "Suggest Current" (or the auto-annotate flow) for AI-assisted annotation.
 
-```bash
-# Core
-pip install arrington-annotation-tool
+## Notes
 
-# Recommended (for running models)
-pip install "arrington-annotation-tool[ultralytics]"
-
-# Full features
-pip install "arrington-annotation-tool[all]"
-```
-
-## CLI
-
-```bash
-aat --help
-aat generate --model best.pt --images ./raw --out ./dataset
-aat view
-aat info
-```
-
-## Python API Example
-
-```python
-from aat import generate_detect_dataset, GenerateConfig, get_engine
-
-cfg = GenerateConfig(
-    images_root="raw-photos",
-    model_path="best.pt",
-    output_root="my-yolo-dataset",
-    confidence=0.15
-)
-result = generate_detect_dataset(cfg)
-print(f"Labeled {result.processed} images")
-```
-
-## Project Goals
-
-- Best-in-class local tool for bootstrapping and refining YOLO datasets.
-- Make AI assistance a delightful, first-class part of manual annotation.
-- Stay small, well-tested, and reusable as a Python library.
+- `engine/` (at the root of this folder) contains the vendored **pre-built** C++ TensorRT worker + all its required native DLLs. `build.ps1` copies this into the final distributable.
+- `engine-src/` contains the **full C++ source** (`.cpp`, `.cu`, `.vcxproj`, etc.) needed to rebuild or modify the inference engine. See `engine-src/README.md` for build instructions.
+- Only your `.engine` model(s) + image/label dataset are external.
+- On a target machine you may still need a matching CUDA 12.x driver/runtime for full TensorRT operation (the worker will give a clear error if a required system DLL is missing).
+- Heavy Python ML libs (torch, ultralytics, ...) are intentionally excluded — all inference runs in the native worker.
+- Rebuild the full app anytime with `build.ps1` (or `build.bat`) after changing `src/aat/`.
+- To update the vendored engine after modifying/rebuilding from `engine-src/`: copy the new `.exe` + DLLs into `engine/`, then re-run the main build script.
 
 ## Development
 
-```bash
-git clone https://github.com/NANOBYTECOMPUTERS/-arrington-annotation-tool.git
-cd -arrington-annotation-tool
-pip install -e ".[ultralytics,test]"
-pytest
-aat --help
+```powershell
+pip install -e .
+# Then run the GUI directly for fast iteration:
+python tools/aat_viewer_app.py
 ```
-
-## License
-
-MIT
